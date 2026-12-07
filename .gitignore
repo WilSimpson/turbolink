@@ -16,7 +16,19 @@ Source/ThirdParty/grpc/
 Source/ThirdParty/protobuf/
 Source/ThirdParty/re2/
 
+# Generated service code (protoc-gen-turbolink --turbolink_out)
+# Matches S{ServiceName}V{N}/ directories produced by the TurboLink code generator.
+# These are regenerated from proto definitions and must not be committed.
+**/Public/S*/
+**/Private/S*/
+**/Private/pb/
+
 # OS files
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+*.exe
+
+# Built locally from the protoc-gen-turbolink repo and copied here (update_turbolink_plugin.bat)
+/Tools/protoc-gen-turbolink.exe
