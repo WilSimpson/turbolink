@@ -7,7 +7,7 @@ using System.Reflection;
 
 public class TurboLinkGrpc : ModuleRules
 {
-	private static TurboLinkPlatform TurboLinkPlatformInstance;
+	private TurboLinkPlatform TurboLinkPlatformInstance;
 
 	public TurboLinkGrpc(ReadOnlyTargetRules Target) : base(Target)
 	{
@@ -36,6 +36,12 @@ public class TurboLinkGrpc : ModuleRules
 		);
 		AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL");
 		AddEngineThirdPartyPrivateStaticDependencies(Target, "zlib");
+
+		// The Windows certificate store is read for TLS roots (TurboLinkGrpcRootCerts.cpp).
+		if (Target.Platform == UnrealTargetPlatform.Win64)
+		{
+			PublicSystemLibraries.Add("crypt32.lib");
+		}
 
 		PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "Private/pb"));
 

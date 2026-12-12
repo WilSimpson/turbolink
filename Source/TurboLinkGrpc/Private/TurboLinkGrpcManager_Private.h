@@ -14,6 +14,8 @@ public:
 		std::shared_ptr<grpc::Channel> RpcChannel;
 		grpc_connectivity_state ChannelState;
 		std::string EndPoint;
+		// ChannelMap key: the endpoint and the transport security it was created with.
+		std::string Key;
 		std::set<UGrpcService*> AttachedServices;
 
 		bool UpdateState()

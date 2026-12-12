@@ -62,6 +62,23 @@ struct TURBOLINKGRPC_API FGrpcResult
 	UPROPERTY(BlueprintReadWrite, Category = TurboLink)
 	FString Message;
 
+	// google.rpc.ErrorInfo.reason from the status details (e.g. "LEASE_SUPERSEDED"). Empty when the
+	// server sent none. Callers decide on this, not on Code alone: one code covers several reasons.
+	UPROPERTY(BlueprintReadWrite, Category = TurboLink)
+	FString Reason;
+
+	// google.rpc.ErrorInfo.domain (e.g. "session.mmo.forever.dev").
+	UPROPERTY(BlueprintReadWrite, Category = TurboLink)
+	FString Domain;
+
+	// google.rpc.ErrorInfo.metadata.
+	UPROPERTY(BlueprintReadWrite, Category = TurboLink)
+	TMap<FString, FString> Metadata;
+
+	// google.rpc.RetryInfo.retry_delay in seconds; 0 when the server sent none.
+	UPROPERTY(BlueprintReadWrite, Category = TurboLink)
+	float RetryAfterSeconds = 0.0f;
+
 	FString GetCodeString() const;
 	FString GetMessageString() const;
 

@@ -36,11 +36,17 @@ public:
 	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Channel Config")
 	bool KeepAlivePermitWithoutCalls = true;
 
+	// Deadline given to a unary call whose caller passed none (DeadLineSeconds == 0), in seconds.
+	// 0 disables it: such calls then wait forever on a stalled connection. Streams never get it.
+	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Channel Config", meta = (ClampMin = "0.0"))
+	float DefaultUnaryDeadlineSeconds = 10.0f;
+
 	//Enable server-side tls connection type. Only sever needs to provide it's certificate to client.
 	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Connection Config")
 	bool EnableServerSideTLS = false;
 
 	// The buffer containing the PEM encoding of the server root certificates.
+	// Empty = the operating system's trust store (public CAs).
 	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Connection Config",
 		DisplayName="PEM encoding server root certs(\\n to separate lines)",
 		meta = (EditCondition = "EnableServerSideTLS", EditConditionHides))

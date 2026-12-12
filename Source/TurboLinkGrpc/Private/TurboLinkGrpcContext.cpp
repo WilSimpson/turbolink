@@ -3,6 +3,8 @@
 #include "TurboLinkGrpcService.h"
 #include "TurboLinkGrpcManager.h"
 #include "TurboLinkGrpcModule.h"
+#include "TurboLinkGrpcConfig.h"
+#include "TurboLinkGrpcStatusDetails.h"
 
 GrpcContext::GrpcContext(FGrpcContextHandle _Handle, UGrpcService* _Service, UGrpcClient* _Client)
 	: Service(_Service)
@@ -28,12 +30,14 @@ void GrpcContext::UpdateState(EGrpcContextState NewState)
 		InitialTag = Service->TurboLinkManager->GetNextTag(AsShared());
 		WriteTag = Service->TurboLinkManager->GetNextTag(AsShared());
 		ReadTag = Service->TurboLinkManager->GetNextTag(AsShared());
+		FinishTag = Service->TurboLinkManager->GetNextTag(AsShared());
 	}
 	else if (ContextState == EGrpcContextState::Done)
 	{
 		Service->TurboLinkManager->RemoveTag(InitialTag);
 		Service->TurboLinkManager->RemoveTag(WriteTag);
 		Service->TurboLinkManager->RemoveTag(ReadTag);
+		Service->TurboLinkManager->RemoveTag(FinishTag);
 	}
 
 	if (Client->OnContextStateChange.IsBound())
@@ -49,7 +53,34 @@ void GrpcContext::TryCancel()
 		return;
 	}
 
+	bCancelRequested = true;
 	RpcContext->TryCancel();
+}
+
+void GrpcContext::ApplyDefaultUnaryDeadline()
+{
+	if (!RpcContext)
+	{
+		return;
+	}
+
+	// The caller (or the generated client, from its DeadLineSeconds argument) already set one.
+	const gpr_timespec current = RpcContext->raw_deadline();
+	if (gpr_time_cmp(current, gpr_inf_future(current.clock_type)) != 0)
+	{
+		return;
+	}
+
+	const FTurboLinkGrpcModule* turboLinkModule = FModuleManager::GetModulePtr<FTurboLinkGrpcModule>("TurboLinkGrpc");
+	const UTurboLinkGrpcConfig* config = turboLinkModule ? turboLinkModule->GetTurboLinkGrpcConfig() : nullptr;
+	const float seconds = config ? config->DefaultUnaryDeadlineSeconds : 0.f;
+	if (seconds <= 0.f)
+	{
+		return;
+	}
+
+	RpcContext->set_deadline(std::chrono::system_clock::now()
+		+ std::chrono::milliseconds((int64)(1000.0 * (double)seconds)));
 }
 
 EGrpcResultCode GrpcContext::ConvertStatusCode(const grpc::Status& RpcStatus)
@@ -118,5 +149,15 @@ FGrpcResult GrpcContext::MakeGrpcResult(const grpc::Status& RpcStatus)
 	EGrpcResultCode errorCode = ConvertStatusCode(RpcStatus);
 	FString message = StringCast<TCHAR>((const UTF8CHAR*)RpcStatus.error_message().c_str()).Get();
 
-	return FGrpcResult(errorCode, message);
+	FGrpcResult result(errorCode, message);
+	if (!RpcStatus.ok())
+	{
+		// grpc-status-details-bin: a serialized google.rpc.Status with ErrorInfo / RetryInfo.
+		const std::string details = RpcStatus.error_details();
+		if (!details.empty())
+		{
+			TurboLinkStatusDetails::Parse((const uint8*)details.data(), details.size(), result);
+		}
+	}
+	return result;
 }
