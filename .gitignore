@@ -32,3 +32,6 @@ Desktop.ini
 
 # Built locally from the protoc-gen-turbolink repo and copied here (update_turbolink_plugin.bat)
 /Tools/protoc-gen-turbolink.exe
+
+# Tools downloaded by generate_protos.ps1 (checksummed against Tools/tools.lock.json)
+/Tools/.cache/

@@ -3,22 +3,71 @@
 #include "TurboLinkGrpcManager_Private.h"
 #include "TurboLinkGrpcContext.h"
 #include "TurboLinkGrpcModule.h"
+#include "TurboLinkMethodTable.h"
+#include "Misc/CoreMisc.h"
+#include "Stats/Stats.h"
 #include "UObject/UObjectHash.h"
 
+DECLARE_STATS_GROUP(TEXT("TurboLink"), STATGROUP_TurboLink, STATCAT_Advanced);
+DECLARE_CYCLE_STAT(TEXT("TurboLink Manager Tick"), STAT_TurboLinkManagerTick, STATGROUP_TurboLink);
+DECLARE_DWORD_COUNTER_STAT(TEXT("Completed calls dispatched"), STAT_TurboLinkDispatched, STATGROUP_TurboLink);
+
+ETurboLinkServiceAudience TurboLinkMethodTable::GetServiceAudience(const FString& TurboLinkServiceName)
+{
+	if (TurboLinkServiceName.EndsWith(TEXT("GameServerService"), ESearchCase::CaseSensitive))
+	{
+		return ETurboLinkServiceAudience::GameServer;
+	}
+	if (TurboLinkServiceName.EndsWith(TEXT("AdminService"), ESearchCase::CaseSensitive) || TurboLinkServiceName.EndsWith(TEXT("OpsService"), ESearchCase::CaseSensitive))
+	{
+		return ETurboLinkServiceAudience::Admin;
+	}
+	return ETurboLinkServiceAudience::Player;
+}
+
+namespace TurboLinkManagerPolicy
+{
+	// Shipping builds only use the services meant for them: a shipping client never opens a
+	// game-server service, a shipping server never an admin one, and a shipping client only the
+	// admin services on the allow-list (in-game GM tools). The backend enforces the same through
+	// token policy and network placement; this keeps a modified client from even trying.
+	static bool IsServiceAllowedInThisBuild(const FString& ServiceName)
+	{
+#if UE_BUILD_SHIPPING
+		const ETurboLinkServiceAudience Audience = TurboLinkMethodTable::GetServiceAudience(ServiceName);
+		const bool bServer = IsRunningDedicatedServer();
+		if (Audience == ETurboLinkServiceAudience::GameServer && !bServer)
+		{
+			return false;
+		}
+		if (Audience == ETurboLinkServiceAudience::Admin)
+		{
+			return !bServer && GetDefault<UTurboLinkGrpcConfig>()->ShippingClientAdminServices.Contains(ServiceName);
+		}
+#endif
+		return true;
+	}
+}
+
 UTurboLinkGrpcManager::UTurboLinkGrpcManager()
-	: d (new UTurboLinkGrpcManager::Private())
-	, NextTag(0)
+	: SharedPrivate(MakeShared<UTurboLinkGrpcManager::Private, ESPMode::ThreadSafe>())
+	, d(SharedPrivate.Get())
 {
 }
 
 UTurboLinkGrpcManager::~UTurboLinkGrpcManager()
 {
-	for (auto& CurrentService : WorkingService)
-	{
-		CurrentService.Value->Shutdown();
-	}
+	// Deinitialize did the work; UObjects are never touched from a destructor.
+}
 
-	delete d;
+ETickableTickType UTurboLinkGrpcManager::GetTickableTickType() const
+{
+	return HasAnyFlags(RF_ClassDefaultObject) ? ETickableTickType::Never : ETickableTickType::Conditional;
+}
+
+TStatId UTurboLinkGrpcManager::GetStatId() const
+{
+	RETURN_QUICK_DECLARE_CYCLE_STAT(UTurboLinkGrpcManager, STATGROUP_Tickables);
 }
 
 void UTurboLinkGrpcManager::Initialize(FSubsystemCollectionBase& Collection)
@@ -36,8 +85,9 @@ void UTurboLinkGrpcManager::Initialize(FSubsystemCollectionBase& Collection)
 		UClass* serviceClass = seriviceClasses[i];
 		ServiceClassMap.Add(serviceClass->GetName(), serviceClass);
 	}
-	//Create global completion queue
-	d->CompletionQueue = std::make_unique<grpc::CompletionQueue>();
+
+	// Completion queue and its thread.
+	d->Start();
 	bIsInitialized = true;
 }
 
@@ -47,33 +97,49 @@ void UTurboLinkGrpcManager::Deinitialize()
 	bIsShutdowning = true;
 	UE_LOG(LogTurboLink, Log, TEXT("Deinitialize TurboLinkGrpcManager"));
 
-	//Shutdown all service
+	//Shutdown all service: cancels their running calls.
 	for (auto& element : WorkingService)
 	{
 		element.Value->Shutdown();
 	}
+
+	// Cancel anything left, drain the completion queue and stop its thread.
+	d->ShutdownCompletionQueue();
+
+	// Deliver what completed (CANCELLED for the cancelled calls): native handlers of unary calls are
+	// always called back once.
+	d->DrainGameThreadQueue(0.0);
+
 	WorkingService.Empty();
 	ShutingDownService.Empty();
-
-	//Shutdown and drain the completion queue
-	d->ShutdownCompletionQueue();
-	d->CompletionQueue = nullptr;
-	GrpcContextMap.Empty();
+	d->ChannelMap.clear();
 
 	//clean class map
 	ServiceClassMap.Empty();
 	bIsInitialized = false;
 }
 
+int32 UTurboLinkGrpcManager::DispatchCompletedCalls(double BudgetSeconds)
+{
+	return d->DrainGameThreadQueue(BudgetSeconds);
+}
+
 void UTurboLinkGrpcManager::Tick(float DeltaTime)
 {
+	SCOPE_CYCLE_COUNTER(STAT_TurboLinkManagerTick);
 	if (bIsShutdowning || !bIsInitialized) return;
 
-	//Check channel state
+	const UTurboLinkGrpcConfig* config = GetDefault<UTurboLinkGrpcConfig>();
+
+	// 1. Completed calls: converted on the completion thread, delivered here.
+	const int32 dispatched = d->DrainGameThreadQueue(config->GameThreadDispatchBudgetMs > 0.f ? config->GameThreadDispatchBudgetMs / 1000.0 : 0.0);
+	INC_DWORD_STAT_BY(STAT_TurboLinkDispatched, dispatched);
+
+	// 2. Channel state (GetState(false) is a cheap atomic read).
 	for (auto& channelElement : d->ChannelMap)
 	{
 		std::shared_ptr<Private::ServiceChannel> serviceChannel = channelElement.second;
-		if (serviceChannel->UpdateState()) 
+		if (serviceChannel->RpcChannel && serviceChannel->UpdateState())
 		{
 			EGrpcServiceState newState = Private::GrpcStateToServiceState(serviceChannel->ChannelState);
 			for (auto& serviceElement : serviceChannel->AttachedServices)
@@ -83,39 +149,9 @@ void UTurboLinkGrpcManager::Tick(float DeltaTime)
 		}
 	}
 
-	// Loop while listening for completed event.
-	gpr_timespec deadline;
-	deadline.clock_type = GPR_CLOCK_MONOTONIC;
-	deadline.tv_nsec = 1;
-	deadline.tv_sec = 0;
+	const int keepServiceAliveWithoutRefrenceSeconds = config->KeepServiceAliveWithoutRefrenceSeconds;
 
-	while (true)
-	{
-		void* event_tag=nullptr;
-		bool ok;
-		auto result = d->CompletionQueue->AsyncNext(&event_tag, &ok, deadline);
-
-		if (result == grpc::CompletionQueue::NextStatus::GOT_EVENT)
-		{
-			TSharedPtr<GrpcContext>* grpcContext = GrpcContextMap.Find(event_tag);
-			if (grpcContext != nullptr)
-			{
-				(*grpcContext)->OnRpcEvent(ok, event_tag);
-			}
-		}
-		else
-		{
-			//time out
-			break;
-		}
-	}
-
-	//get config instance
-	FTurboLinkGrpcModule* turboLinkModule = FModuleManager::GetModulePtr<FTurboLinkGrpcModule>("TurboLinkGrpc");
-	const UTurboLinkGrpcConfig* config = turboLinkModule->GetTurboLinkGrpcConfig();
-	int keepServiceAliveWithoutRefrenceSeconds = config->KeepServiceAliveWithoutRefrenceSeconds;
-
-	//Tick working service
+	// 3. Working services: finished contexts, unreferenced services.
 	for (auto it = WorkingService.CreateIterator(); it; ++it)
 	{
 		UGrpcService* service = it.Value();
@@ -139,7 +175,6 @@ void UTurboLinkGrpcManager::Tick(float DeltaTime)
 			}
 		}
 	}
-	WorkingService.Compact();
 
 	//Tick shuting down service
 	for (auto it = ShutingDownService.CreateIterator(); it; ++it)
@@ -153,21 +188,32 @@ void UTurboLinkGrpcManager::Tick(float DeltaTime)
 			it.RemoveCurrent();
 		}
 	}
-	ShutingDownService.Compact();
 }
 
 UGrpcService* UTurboLinkGrpcManager::MakeService(const FString& ServiceName)
 {
-	UGrpcService** workingService = WorkingService.Find(ServiceName);
+	if (!bIsInitialized || bIsShutdowning)
+	{
+		UE_LOG(LogTurboLink, Warning, TEXT("MakeService[%s] while the manager is not running."), *ServiceName);
+		return nullptr;
+	}
 
-	//find existent working service 
+	if (!TurboLinkManagerPolicy::IsServiceAllowedInThisBuild(ServiceName))
+	{
+		UE_LOG(LogTurboLink, Error, TEXT("Service[%s] is not available in this build (audience policy)."), *ServiceName);
+		return nullptr;
+	}
+
+	TObjectPtr<UGrpcService>* workingService = WorkingService.Find(ServiceName);
+
+	//find existent working service
 	if (workingService != nullptr)
 	{
 		//add refrence
 		(*workingService)->RefrenceCounts += 1;
 		(*workingService)->StartPendingShutdown = 0.0;
 
-		UE_LOG(LogTurboLink, Log, TEXT("MakeService service[%s], RefrenceCounts=[%d]"), *ServiceName, (*workingService)->RefrenceCounts);
+		UE_LOG(LogTurboLink, Verbose, TEXT("MakeService service[%s], RefrenceCounts=[%d]"), *ServiceName, (*workingService)->RefrenceCounts);
 		return *workingService;
 	}
 
@@ -183,18 +229,27 @@ UGrpcService* UTurboLinkGrpcManager::MakeService(const FString& ServiceName)
 	service->TurboLinkManager = this;
 	service->RefrenceCounts = 1;
 	WorkingService.Add(ServiceName, service);
+	UE_LOG(LogTurboLink, Verbose, TEXT("MakeService service[%s] created"), *ServiceName);
 	return service;
 }
 
 void UTurboLinkGrpcManager::ReleaseService(UGrpcService* Service)
 {
-	check(Service);
+	if (Service == nullptr || Service->bIsShutingDown)
+	{
+		return;
+	}
+	if (Service->RefrenceCounts <= 0)
+	{
+		UE_LOG(LogTurboLink, Warning, TEXT("ReleaseService service[%s] released more often than made."), *(Service->GetName()));
+		return;
+	}
 
 	//release refrence
-	if (Service->RefrenceCounts > 1) 
+	if (Service->RefrenceCounts > 1)
 	{
 		Service->RefrenceCounts -= 1;
-		UE_LOG(LogTurboLink, Log, TEXT("ReleaseService service[%s], RefrenceCounts=[%d]"), *(Service->GetName()), Service->RefrenceCounts);
+		UE_LOG(LogTurboLink, Verbose, TEXT("ReleaseService service[%s], RefrenceCounts=[%d]"), *(Service->GetName()), Service->RefrenceCounts);
 		return;
 	}
 
@@ -202,30 +257,31 @@ void UTurboLinkGrpcManager::ReleaseService(UGrpcService* Service)
 	Service->RefrenceCounts = 0;
 	Service->StartPendingShutdown = FPlatformTime::Seconds();
 
-	UE_LOG(LogTurboLink, Log, TEXT("ReleaseService service[%s], StartPendingShutdown..."), *(Service->GetName()));
+	UE_LOG(LogTurboLink, Verbose, TEXT("ReleaseService service[%s], StartPendingShutdown..."), *(Service->GetName()));
 }
 
 EGrpcServiceState UTurboLinkGrpcManager::GetServiceState(UGrpcService* Service)
 {
-	check(Service != nullptr);
-
+	if (Service == nullptr)
+	{
+		return EGrpcServiceState::NotCreate;
+	}
 	return Service->GetServiceState();
 }
 
 void* UTurboLinkGrpcManager::GetNextTag(TSharedPtr<GrpcContext> Context)
 {
-	void* nextTag = (void*)(++NextTag);
-	GrpcContextMap.Add(nextTag, Context);
-	return nextTag;
+	check(Context.IsValid());
+	return d->RegisterTag(Context.ToSharedRef());
 }
 
 void UTurboLinkGrpcManager::RemoveTag(void* Tag)
 {
-	GrpcContextMap.Remove(Tag);
+	d->UnregisterTag(Tag);
 }
 
 FGrpcContextHandle UTurboLinkGrpcManager::GetNextContextHandle()
 {
-	FGrpcContextHandle nextHandle(++NextContextHandle);
+	FGrpcContextHandle nextHandle(NextContextHandle.fetch_add(1) + 1);
 	return nextHandle;
 }

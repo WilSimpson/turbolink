@@ -1,0 +1,27 @@
+{
+  "comment": "Pinned code-generation tools. generate_protos.ps1 refuses a tool whose version or checksum does not match. Update with generate_protos.ps1 -UpdateToolLock (records the sha256 of what was downloaded/built) and review the diff like code.",
+  "buf": {
+    "version": "1.75.0",
+    "url": "https://github.com/bufbuild/buf/releases/download/v{version}/buf-{os}-{arch}{ext}",
+    "sha256": {
+      "Windows-x86_64": "",
+      "Linux-x86_64": "",
+      "Linux-aarch64": "",
+      "Darwin-x86_64": "",
+      "Darwin-arm64": ""
+    }
+  },
+  "protoc-gen-turbolink": {
+    "repository": "https://github.com/forever-dev/protoc-gen-turbolink",
+    "commit": "",
+    "sha256": ""
+  },
+  "protoc": {
+    "comment": "Ships with the TurboLink third-party bundle (Source/ThirdParty/protobuf/bin); its sha256 per host OS.",
+    "sha256": {
+      "Windows": "",
+      "Linux": "",
+      "Darwin": ""
+    }
+  }
+}

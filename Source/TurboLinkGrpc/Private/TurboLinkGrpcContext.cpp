@@ -5,6 +5,7 @@
 #include "TurboLinkGrpcModule.h"
 #include "TurboLinkGrpcConfig.h"
 #include "TurboLinkGrpcStatusDetails.h"
+#include "TurboLinkGrpcTracing.h"
 
 GrpcContext::GrpcContext(FGrpcContextHandle _Handle, UGrpcService* _Service, UGrpcClient* _Client)
 	: Service(_Service)
@@ -12,49 +13,131 @@ GrpcContext::GrpcContext(FGrpcContextHandle _Handle, UGrpcService* _Service, UGr
 	, Handle(_Handle)
 	, ContextState(EGrpcContextState::Ready)
 {
-	UE_LOG(LogTurboLink, Verbose, TEXT("Construct GrpcContext"));
+	check(IsInGameThread());
+	if (_Service != nullptr && _Service->TurboLinkManager != nullptr)
+	{
+		Runtime = _Service->TurboLinkManager->GetRuntime();
+	}
+	WeakClient = _Client;
+	UE_LOG(LogTurboLink, VeryVerbose, TEXT("Construct GrpcContext"));
 }
 
 GrpcContext::~GrpcContext()
 {
-	UE_LOG(LogTurboLink, Verbose, TEXT("Destruct GrpcContext"));
+	UE_LOG(LogTurboLink, VeryVerbose, TEXT("Destruct GrpcContext"));
+}
+
+void GrpcContext::PostToGameThread(TUniqueFunction<void()>&& Task)
+{
+	if (Runtime.IsValid())
+	{
+		Runtime->PostToGameThread(MoveTemp(Task));
+	}
 }
 
 void GrpcContext::UpdateState(EGrpcContextState NewState)
 {
 	if (GetState() == NewState) return;
 
-	ContextState = NewState;
-	if (ContextState == EGrpcContextState::Initialing)
+	ContextState.store(NewState, std::memory_order_release);
+	if (NewState == EGrpcContextState::Initialing)
 	{
-		InitialTag = Service->TurboLinkManager->GetNextTag(AsShared());
-		WriteTag = Service->TurboLinkManager->GetNextTag(AsShared());
-		ReadTag = Service->TurboLinkManager->GetNextTag(AsShared());
-		FinishTag = Service->TurboLinkManager->GetNextTag(AsShared());
+		check(Runtime.IsValid());
+		TSharedRef<GrpcContext, ESPMode::ThreadSafe> Self = AsShared();
+		InitialTag = Runtime->RegisterTag(Self);
+		WriteTag = Runtime->RegisterTag(Self);
+		ReadTag = Runtime->RegisterTag(Self);
+		FinishTag = Runtime->RegisterTag(Self);
+
+		// Correlation headers (traceparent / x-request-id). The channel interceptor adds any that are
+		// missing for calls made outside a GrpcContext; here the request id is also kept for FGrpcResult.
+		if (RpcContext)
+		{
+			RequestId = TurboLinkTracing::NewRequestId();
+			RpcContext->AddMetadata(TurboLinkTracing::RequestIdHeader, (const char*)StringCast<UTF8CHAR>(*RequestId).Get());
+			const FString TraceParent = TurboLinkTracing::MakeTraceParentForCurrentScope();
+			if (!TraceParent.IsEmpty())
+			{
+				RpcContext->AddMetadata(TurboLinkTracing::TraceParentHeader, (const char*)StringCast<UTF8CHAR>(*TraceParent).Get());
+			}
+		}
 	}
-	else if (ContextState == EGrpcContextState::Done)
+	else if (NewState == EGrpcContextState::Done)
 	{
-		Service->TurboLinkManager->RemoveTag(InitialTag);
-		Service->TurboLinkManager->RemoveTag(WriteTag);
-		Service->TurboLinkManager->RemoveTag(ReadTag);
-		Service->TurboLinkManager->RemoveTag(FinishTag);
+		if (Runtime.IsValid())
+		{
+			Runtime->UnregisterTag(InitialTag);
+			Runtime->UnregisterTag(WriteTag);
+			Runtime->UnregisterTag(ReadTag);
+			Runtime->UnregisterTag(FinishTag);
+		}
 	}
 
-	if (Client->OnContextStateChange.IsBound())
+	// OnContextStateChange and the native finish handler are game-thread only. Posted events keep
+	// their order: a stream's last messages are delivered before its Done.
+	auto NotifyOnGameThread = [](const TSharedRef<GrpcContext, ESPMode::ThreadSafe>& Self, EGrpcContextState State)
 	{
-		Client->OnContextStateChange.Broadcast(Handle, NewState);
+		if (UGrpcClient* GrpcClient = Self->WeakClient.Get())
+		{
+			if (GrpcClient->OnContextStateChange.IsBound())
+			{
+				GrpcClient->OnContextStateChange.Broadcast(Self->GetHandle(), State);
+			}
+		}
+		if (State == EGrpcContextState::Done && Self->NativeFinishHandler)
+		{
+			FGrpcNativeFinishHandler Finish = MoveTemp(Self->NativeFinishHandler);
+			Self->NativeFinishHandler = nullptr;
+			Finish();
+		}
+	};
+
+	TSharedRef<GrpcContext, ESPMode::ThreadSafe> Self = AsShared();
+	if (IsInGameThread())
+	{
+		NotifyOnGameThread(Self, NewState);
+	}
+	else
+	{
+		PostToGameThread([Self, NewState, NotifyOnGameThread]()
+		{
+			NotifyOnGameThread(Self, NewState);
+		});
+	}
+}
+
+void GrpcContext::DispatchRpcEvent(bool Ok, const void* EventTag)
+{
+	FScopeLock Lock(&CallLock);
+	if (GetState() == EGrpcContextState::Done)
+	{
+		return;
+	}
+	OnRpcEvent(Ok, EventTag);
+}
+
+void GrpcContext::MarkDoneWithoutCall()
+{
+	FScopeLock Lock(&CallLock);
+	if (GetState() == EGrpcContextState::Ready)
+	{
+		ContextState.store(EGrpcContextState::Done, std::memory_order_release);
 	}
 }
 
 void GrpcContext::TryCancel()
 {
-	if (GetState() == EGrpcContextState::Ready || GetState() == EGrpcContextState::Done)
+	const EGrpcContextState State = GetState();
+	if (State == EGrpcContextState::Ready || State == EGrpcContextState::Done)
 	{
 		return;
 	}
 
-	bCancelRequested = true;
-	RpcContext->TryCancel();
+	bCancelRequested.store(true, std::memory_order_release);
+	if (RpcContext)
+	{
+		RpcContext->TryCancel();
+	}
 }
 
 void GrpcContext::ApplyDefaultUnaryDeadline()
@@ -64,6 +147,15 @@ void GrpcContext::ApplyDefaultUnaryDeadline()
 		return;
 	}
 
+	const UTurboLinkGrpcConfig* config = GetDefault<UTurboLinkGrpcConfig>();
+
+	// Queue the call while the channel connects or reconnects instead of failing it at once with
+	// UNAVAILABLE; the deadline below still bounds the wait.
+	if (config->bWaitForReady)
+	{
+		RpcContext->set_wait_for_ready(true);
+	}
+
 	// The caller (or the generated client, from its DeadLineSeconds argument) already set one.
 	const gpr_timespec current = RpcContext->raw_deadline();
 	if (gpr_time_cmp(current, gpr_inf_future(current.clock_type)) != 0)
@@ -71,9 +163,7 @@ void GrpcContext::ApplyDefaultUnaryDeadline()
 		return;
 	}
 
-	const FTurboLinkGrpcModule* turboLinkModule = FModuleManager::GetModulePtr<FTurboLinkGrpcModule>("TurboLinkGrpc");
-	const UTurboLinkGrpcConfig* config = turboLinkModule ? turboLinkModule->GetTurboLinkGrpcConfig() : nullptr;
-	const float seconds = config ? config->DefaultUnaryDeadlineSeconds : 0.f;
+	const float seconds = config->DefaultUnaryDeadlineSeconds;
 	if (seconds <= 0.f)
 	{
 		return;
@@ -81,6 +171,13 @@ void GrpcContext::ApplyDefaultUnaryDeadline()
 
 	RpcContext->set_deadline(std::chrono::system_clock::now()
 		+ std::chrono::milliseconds((int64)(1000.0 * (double)seconds)));
+}
+
+FGrpcResult GrpcContext::MakeResult() const
+{
+	FGrpcResult result = MakeGrpcResult(RpcStatus);
+	result.RequestId = RequestId;
+	return result;
 }
 
 EGrpcResultCode GrpcContext::ConvertStatusCode(const grpc::Status& RpcStatus)
@@ -157,6 +254,10 @@ FGrpcResult GrpcContext::MakeGrpcResult(const grpc::Status& RpcStatus)
 		if (!details.empty())
 		{
 			TurboLinkStatusDetails::Parse((const uint8*)details.data(), details.size(), result);
+		}
+		if (const FString* correlationId = result.Metadata.Find(TEXT("correlation_id")))
+		{
+			result.CorrelationId = *correlationId;
 		}
 	}
 	return result;

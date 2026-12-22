@@ -8,6 +8,8 @@
 #include "HAL/ExceptionHandling.h"
 #include "Logging/LogMacros.h"
 #include "Logging/LogVerbosity.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 
 #if PLATFORM_WINDOWS
 #include "Windows/PreWindowsApi.h"
@@ -25,27 +27,64 @@
 
 DEFINE_LOG_CATEGORY(LogTurboLink);
 
-void GrpcLogEntry(gpr_log_func_args* args)
+static void GrpcLogEntry(gpr_log_func_args* args)
 {
-	FString logMessage = FString::Printf(TEXT("grpc:(%s:%d)%s"), 
+	// gRPC calls this from its own threads; format only what the log category will keep.
+	ELogVerbosity::Type verbosity = ELogVerbosity::Log;
+	switch (args->severity)
+	{
+	case GPR_LOG_SEVERITY_DEBUG:
+		verbosity = ELogVerbosity::Verbose;
+		break;
+	case GPR_LOG_SEVERITY_INFO:
+		verbosity = ELogVerbosity::Log;
+		break;
+	case GPR_LOG_SEVERITY_ERROR:
+	default:
+		verbosity = ELogVerbosity::Error;
+		break;
+	}
+	if (LogTurboLink.IsSuppressed(verbosity))
+	{
+		return;
+	}
+
+	const FString logMessage = FString::Printf(TEXT("grpc:(%s:%d)%s"),
 		StringCast<TCHAR>((const UTF8CHAR*)(args->file)).Get(),
 		args->line, 
 		StringCast<TCHAR>((const UTF8CHAR*)(args->message)).Get());
 
-    ELogVerbosity::Type logSeverity = ELogVerbosity::Type::Log;
-    switch (args->severity)
-    {
-    case GPR_LOG_SEVERITY_DEBUG:
+	switch (verbosity)
+	{
+	case ELogVerbosity::Verbose:
 		UE_LOG(LogTurboLink, Verbose, TEXT("%s"), *logMessage);
 		break;
-    case GPR_LOG_SEVERITY_INFO:
+	case ELogVerbosity::Log:
 		UE_LOG(LogTurboLink, Log, TEXT("%s"), *logMessage);
-        break;
-    case GPR_LOG_SEVERITY_ERROR:
+		break;
+	default:
 		UE_LOG(LogTurboLink, Error, TEXT("%s"), *logMessage);
-        break;
-    }
+		break;
+	}
+}
 
+static gpr_log_severity GetConfiguredGrpcLogSeverity(const UTurboLinkGrpcConfig* Config)
+{
+	int32 level = Config ? Config->GrpcCoreLogLevel : 0;
+#if !UE_BUILD_SHIPPING
+	FString fromCommandLine;
+	if (FParse::Value(FCommandLine::Get(), TEXT("TurboLinkGrpcLog="), fromCommandLine))
+	{
+		level = fromCommandLine.Equals(TEXT("debug"), ESearchCase::IgnoreCase) ? 2
+			: fromCommandLine.Equals(TEXT("info"), ESearchCase::IgnoreCase) ? 1 : 0;
+	}
+#endif
+	switch (level)
+	{
+	case 2: return GPR_LOG_SEVERITY_DEBUG;
+	case 1: return GPR_LOG_SEVERITY_INFO;
+	default: return GPR_LOG_SEVERITY_ERROR;
+	}
 }
 
 FTurboLinkGrpcModule::FTurboLinkGrpcModule()
@@ -61,11 +100,12 @@ void FTurboLinkGrpcModule::StartupModule()
 {
 	UE_LOG(LogTurboLink, Log, TEXT("Startup TurboLinkGrpcModule"));
 
-	gpr_set_log_verbosity(GPR_LOG_SEVERITY_DEBUG);
-	gpr_set_log_function(GrpcLogEntry);
-
 	//Access config via 'class default object'
-	GetTurboLinkGrpcConfig();
+	const UTurboLinkGrpcConfig* config = GetTurboLinkGrpcConfig();
+
+	// ERROR by default: DEBUG logs every frame of every call and costs real time.
+	gpr_set_log_verbosity(GetConfiguredGrpcLogSeverity(config));
+	gpr_set_log_function(GrpcLogEntry);
 
 #if WITH_EDITOR
 	//register grpc message script struct

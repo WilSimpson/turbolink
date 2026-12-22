@@ -79,8 +79,20 @@ struct TURBOLINKGRPC_API FGrpcResult
 	UPROPERTY(BlueprintReadWrite, Category = TurboLink)
 	float RetryAfterSeconds = 0.0f;
 
+	// The x-request-id this client sent with the call (TurboLink sets one on every call). Quote it,
+	// with CorrelationId, when reporting a failure: the backend logs both.
+	UPROPERTY(BlueprintReadOnly, Category = TurboLink)
+	FString RequestId;
+
+	// ErrorInfo.metadata["correlation_id"] (the API sends it with INTERNAL). Empty when absent.
+	UPROPERTY(BlueprintReadOnly, Category = TurboLink)
+	FString CorrelationId;
+
 	FString GetCodeString() const;
 	FString GetMessageString() const;
+
+	// Code, message, reason, domain, request id and correlation id on one line, for logs.
+	FString GetDiagnosticString() const;
 
 	FGrpcResult() : Code(EGrpcResultCode::NotDefined), Message(TEXT("")) { }
 	FGrpcResult(EGrpcResultCode _Code, const FString& _Message) : Code(_Code), Message(_Message) { }
@@ -114,11 +126,23 @@ struct TURBOLINKGRPC_API FGrpcMetaData
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnContextStateChange, FGrpcContextHandle, Handle, EGrpcContextState, NewState);
 
+/**
+ * Native completion handler of one call: the generated Call<Method>() lambda API stores it on the
+ * call's context. Runs on the game thread, exactly once for a unary call (response, error, or
+ * CANCELLED when the call is cancelled or TurboLink shuts down), once per message for a stream.
+ * ResponseStruct points at the call's response USTRUCT (a default one on error).
+ */
+typedef TFunction<void(const FGrpcResult& /*Result*/, const void* /*ResponseStruct*/)> FGrpcNativeResponseHandler;
+
+/** Native end-of-call handler (streams): game thread, once, when the call reaches Done. */
+typedef TFunction<void()> FGrpcNativeFinishHandler;
+
 UCLASS(ClassGroup = TurboLink, BlueprintType, Abstract)
 class TURBOLINKGRPC_API UGrpcClient : public UObject
 {
 	GENERATED_BODY()
 	friend class UGrpcService;
+	friend class GrpcContext;
 
 public:
 	UPROPERTY(BlueprintAssignable, Category = TurboLink)
@@ -130,8 +154,25 @@ public:
 	UFUNCTION(BlueprintCallable, Category = TurboLink)
 	void TryCancelContext(FGrpcContextHandle Handle);
 
+	// Messages written to a client/bidi stream that are queued behind the one in flight.
+	UFUNCTION(BlueprintCallable, Category = TurboLink)
+	int32 GetPendingSendCount(FGrpcContextHandle Handle) const;
+
+	// True when a stream's send queue is above its high-water mark: stop producing until it drains
+	// (the WriteComplete event fires when the queue is empty). Writes beyond the hard limit
+	// (UTurboLinkGrpcConfig::MaxPendingStreamWrites) are refused, see SendQueueOverflowPolicy.
+	UFUNCTION(BlueprintCallable, Category = TurboLink)
+	bool IsSendBackpressured(FGrpcContextHandle Handle) const;
+
 	UFUNCTION(BlueprintCallable, Category = TurboLink)
 	virtual void Shutdown();
+
+	// Stores a native completion handler on a context made with Init<Method>() and not started yet.
+	// Used by the generated Call<Method>() API; returns false for an unknown handle.
+	bool SetNativeResponseHandler(FGrpcContextHandle Handle, FGrpcNativeResponseHandler Handler);
+
+	// Stores a native handler called once on the game thread when the call is over (Done).
+	bool SetNativeFinishHandler(FGrpcContextHandle Handle, FGrpcNativeFinishHandler Handler);
 
 protected:
 	UGrpcService* Service;

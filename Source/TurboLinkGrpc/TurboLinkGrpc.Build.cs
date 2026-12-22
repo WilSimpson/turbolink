@@ -12,7 +12,16 @@ public class TurboLinkGrpc : ModuleRules
 	public TurboLinkGrpc(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
+
+		// UBT unity stays off: protoc's .pb.cc files define file-local statics with the same names
+		// (file_default_instances, schemas) and MSVC's init_seg pragma, so they cannot share a
+		// translation unit. The TurboLink wrapper code IS unity-built: Tools/postprocess_generated.py
+		// groups each generated directory into one <Dir>.Unity.cpp (226 files -> 19 TUs).
+		// See Docs/api/ADR-002-generated-code-layout.md.
 		bUseUnity = false;
+
+		// gRPC/protobuf stay private to this module: dependents only see the hand-written runtime
+		// headers and the generated USTRUCT/UCLASS headers, never grpcpp or protobuf.
 		TurboLinkPlatformInstance = GetTurboLinkPlatformInstance(Target);
 
 		PublicDependencyModuleNames.AddRange(

@@ -30,7 +30,7 @@ void FTurboLinkEditorModule::StartupModule()
 	// This will force initialization GrpcMessageTagsManager
 	UGrpcMessageTagsManager::Get();
 
-	FCoreDelegates::OnPostEngineInit.AddLambda([]() {
+	FCoreDelegates::GetOnPostEngineInit().AddLambda([]() {
 		// Register GrpcMessageTagGraphPinFactory
 		TSharedPtr<FGrpcMessageTagGraphPinFactory> grpcMessageTagGraphPinFactory = MakeShareable(new FGrpcMessageTagGraphPinFactory());
 		FEdGraphUtilities::RegisterVisualPinFactory(grpcMessageTagGraphPinFactory);
