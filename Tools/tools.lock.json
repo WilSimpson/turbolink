@@ -4,7 +4,7 @@
     "version": "1.75.0",
     "url": "https://github.com/bufbuild/buf/releases/download/v{version}/buf-{os}-{arch}{ext}",
     "sha256": {
-      "Windows-x86_64": "",
+      "Windows-x86_64": "de35b288e7962ac72aefee5048aff80551a4f0e6ac865a21f838693461ac8b8d",
       "Linux-x86_64": "",
       "Linux-aarch64": "",
       "Darwin-x86_64": "",
@@ -14,12 +14,12 @@
   "protoc-gen-turbolink": {
     "repository": "https://github.com/forever-dev/protoc-gen-turbolink",
     "commit": "",
-    "sha256": ""
+    "sha256": "9841afde99d27da8d0a33760fe005261e44c10b9f239eeb9a9c10b1f7f66541f"
   },
   "protoc": {
     "comment": "Ships with the TurboLink third-party bundle (Source/ThirdParty/protobuf/bin); its sha256 per host OS.",
     "sha256": {
-      "Windows": "",
+      "Windows": "d264e406e7fea7143a5c9b473c3044407fc1a45de42d4ccfb987f79e6006d787",
       "Linux": "",
       "Darwin": ""
     }
