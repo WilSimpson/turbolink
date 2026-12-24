@@ -24,7 +24,9 @@ What it does (Docs/api/ADR-001-grpc-threading.md, ADR-002-generated-code-layout.
   4. *Marshaling.cpp: proto enum values are mapped with TurboLinkEnumCast (unknown -> 0, the
      _UNSPECIFIED value) instead of an unchecked cast into a uint8 UENUM. An optional message field is
      a TSharedPtr: it is sent only when it is set, and stays null when it was not received. A
-     conversion left without that guard is a problem, and the run fails.
+     conversion left without that guard is a problem, and the run fails. Every other `optional` field
+     gets a flag beside it, bHas<Field> (*Message.h): it says whether the field was received, and
+     without it the field is not sent.
   5. Emits Private/SMmoApiManifest/TurboLinkMethodTable.cpp (every method with its kind and
      audience; drives retry service configs and the audience policy) and
      Private/SMmoApiManifest/api_manifest.json (per-file audience, for the per-audience module
@@ -354,6 +356,88 @@ def unguarded_messages(text):
     return left
 
 
+PB_CLASS = re.compile(r"class_definition:(mmo\.[\w.]+)\)(.*?)class_scope:\1\)", re.S)
+PB_OPTIONAL = re.compile(r"^  // optional \.?[\w.]+ (\w+) = \d+", re.M)
+RECEIVE = re.compile(r"^void GRPC_TO_TURBOLINK\(const ::([\w:]+)\* in, (\w+)\* out\)\r?\n\{.*?^\}", re.S | re.M)
+SEND = re.compile(r"^void TURBOLINK_TO_GRPC\(const \w+\* in, ::([\w:]+)\* out\)\r?\n\{.*?^\}", re.S | re.M)
+
+
+def message_key(name):
+    """One name for a message, however it is written: mmo.x.v1.Outer.Inner or mmo::x::v1::Outer_Inner."""
+    return re.sub(r"\W+", "_", name)
+
+
+def optional_fields(text):
+    """The `optional` fields of the messages in a .pb.h, by message. Fields of a message type are left
+    out: they are pointers (guard_optional_messages)."""
+    found = {}
+    for message in PB_CLASS.finditer(text):
+        fields = [f for f in PB_OPTIONAL.findall(message[2])
+                  if not re.search(rf"(?<!string)\* (?:\w+ )?mutable_{f}\(", message[2])]
+        if fields:
+            found[message_key(message[1])] = fields
+    return found
+
+
+def flag_optional_fields(text, optional):
+    """Reads and writes the flags of the optional fields. Returns the text, {(struct, field)} of the
+    flags, and what could not be converted."""
+    names, flags, left = {}, set(), []
+
+    def receive(match):
+        body = match[0]
+        for field in optional.get(message_key(match[1]), ()):
+            line = re.search(rf"^    out->(\w+)=.*\bin->{field}\(\).*;(\r?)$", body, re.M)
+            if not line:
+                left.append(f"{match[1]}: {field} is received without its flag")
+                continue
+            names[message_key(match[1]), field] = line[1]
+            flags.add((match[2], line[1]))
+            flag = f"    out->bHas{line[1]}=in->has_{field}();{line[2]}"
+            if flag not in body:
+                body = body[:line.end()] + "\n" + flag + body[line.end():]
+        return body
+
+    def send(match):
+        body = match[0]
+        for field in optional.get(message_key(match[1]), ()):
+            name = names.get((message_key(match[1]), field))
+            body = re.sub(
+                rf"^    (out->set_{field}\(.*\);)(\r?)$",
+                lambda m: f"    if (in->bHas{name}){m[2]}\n    {{{m[2]}\n        {m[1]}{m[2]}\n    }}{m[2]}",
+                body, flags=re.M)
+            if name is None or f"if (in->bHas{name})" not in body:
+                left.append(f"{match[1]}: {field} is sent without its flag")
+        return body
+
+    text = RECEIVE.sub(receive, text)
+    return SEND.sub(send, text), flags, left
+
+
+def transform_message_h(text, flags):
+    """Adds the flags to the structs. Returns the text and the flags it found a struct for."""
+    done = set()
+
+    def struct(match):
+        body = match[0]
+        for owner, name in sorted(flags):
+            if owner != match[1]:
+                continue
+            line = re.search(rf"^    [^\s/][^\n;]* {name}(?: = [^\n;]+)?;(\r?)$", body, re.M)
+            if not line:
+                continue
+            done.add((owner, name))
+            if f"bool bHas{name} = false;" not in body:
+                end = line[1] + "\n"
+                body = (body[:line.end()] + "\n" + end
+                        + f"    // Whether {name} was received; without it {name} is not sent." + end
+                        + "    UPROPERTY(BlueprintReadWrite, Category = TurboLink)" + end
+                        + f"    bool bHas{name} = false;{line[1]}" + body[line.end():])
+        return body
+
+    return re.sub(r"^struct (\w+) : public FGrpcMessage\r?\n\{.*?^\};", struct, text, flags=re.S | re.M), done
+
+
 def transform_marshaling_cpp(text):
     nl = nl_of(text)
     text = guard_optional_messages(text)
@@ -526,6 +610,13 @@ def main():
     private = os.path.join(root, "Private")
     public = os.path.join(root, "Public")
 
+    optional = {}
+    for folder, _, files in os.walk(os.path.join(private, "pb", "mmo")):
+        for f in sorted(files):
+            if f.endswith(".pb.h") and not f.endswith(".grpc.pb.h"):
+                optional.update(optional_fields(read(os.path.join(folder, f))))
+    flags = set()
+
     lambdas_by_service = {}
     for d in sorted(os.listdir(public)):
         full = os.path.join(public, d)
@@ -563,8 +654,22 @@ def main():
                 new = transform_private_cpp(text)
             elif ext in (".cpp", ".inl") and stem.endswith("Marshaling"):
                 new, left = transform_marshaling_cpp(text)
-                problems += [f"{path}: {p}" for p in left]
+                new, found, unflagged = flag_optional_fields(new, optional)
+                flags |= found
+                problems += [f"{path}: {p}" for p in left + unflagged]
             writer.write(path, new)
+
+    placed = set()
+    for d in sorted(os.listdir(public)):
+        full = os.path.join(public, d)
+        if os.path.isdir(full) and d.startswith("S"):
+            for f in sorted(os.listdir(full)):
+                if f.endswith("Message.h"):
+                    path = os.path.join(full, f)
+                    text, done = transform_message_h(read(path), flags)
+                    placed |= done
+                    writer.write(path, text)
+    problems += [f"{public}: {owner} has no place for the flag of {name}" for owner, name in sorted(flags - placed)]
 
     methods = collect_methods(root)
     emit_method_table(root, methods, writer)

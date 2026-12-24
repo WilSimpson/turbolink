@@ -1,10 +1,11 @@
 // Automation tests of the TurboLink runtime pieces that need no server: enum mapping, tracing headers,
-// service-config generation, service audiences and optional message fields. Run with "Automation RunTests MMO.Api.TurboLink".
+// service-config generation, service audiences and optional fields. Run with "Automation RunTests MMO.Api.TurboLink".
 #include "CoreMinimal.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Misc/AutomationTest.h"
+#include "SMmoIdentityV1/AccountServiceMarshaling.h"
 #include "SMmoInventoryV1/InventoryGameServerServiceMarshaling.h"
 #include "TurboLinkGrpcConfig.h"
 #include "TurboLinkGrpcEnumCast.h"
@@ -94,6 +95,40 @@ bool FMMOApiTurboLinkOptionalMessageTest::RunTest(const FString& Parameters)
 	::mmo::inventory::v1::OpenInventorySessionRequest Request;
 	TURBOLINK_TO_GRPC(&Frame, &Request);
 	TestTrue(TEXT("a oneof case without a message is sent empty"), Request.has_apply_ops());
+	return true;
+}
+
+// "Never asked" is not "no": the player's answer about performance data is absent until there is one.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMOApiTurboLinkOptionalFieldTest, "MMO.Api.TurboLink.OptionalField",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::ServerContext | EAutomationTestFlags::EngineFilter)
+bool FMMOApiTurboLinkOptionalFieldTest::RunTest(const FString& Parameters)
+{
+	struct FCase
+	{
+		const TCHAR* Name;
+		bool bHas;
+		bool bValue;
+	};
+	for (const FCase& Case : { FCase{ TEXT("absent"), false, false }, FCase{ TEXT("false"), true, false }, FCase{ TEXT("true"), true, true } })
+	{
+		FGrpcMmoIdentityV1PrivacyChoices Choices;
+		TestFalse(TEXT("absent by default"), Choices.bHasClientDiagnostics);
+		Choices.bHasClientDiagnostics = Case.bHas;
+		Choices.ClientDiagnostics = Case.bValue;
+
+		::mmo::identity::v1::PrivacyChoices Sent;
+		TURBOLINK_TO_GRPC(&Choices, &Sent);
+		TestEqual(FString::Printf(TEXT("%s: sent"), Case.Name), Sent.has_client_diagnostics(), Case.bHas);
+		TestEqual(FString::Printf(TEXT("%s: value sent"), Case.Name), Sent.client_diagnostics(), Case.bValue);
+
+		// The opposite before, so that a field left alone shows.
+		FGrpcMmoIdentityV1PrivacyChoices Received;
+		Received.bHasClientDiagnostics = !Case.bHas;
+		Received.ClientDiagnostics = !Case.bValue;
+		GRPC_TO_TURBOLINK(&Sent, &Received);
+		TestEqual(FString::Printf(TEXT("%s: received"), Case.Name), Received.bHasClientDiagnostics, Case.bHas);
+		TestEqual(FString::Printf(TEXT("%s: value received"), Case.Name), Received.ClientDiagnostics, Case.bValue);
+	}
 	return true;
 }
 
