@@ -29,6 +29,7 @@ DEFINE_LOG_CATEGORY(LogTurboLink);
 
 static void GrpcLogEntry(gpr_log_func_args* args)
 {
+#if !NO_LOGGING	// a Shipping build without logs has no log category to ask
 	// gRPC calls this from its own threads; format only what the log category will keep.
 	ELogVerbosity::Type verbosity = ELogVerbosity::Log;
 	switch (args->severity)
@@ -66,6 +67,7 @@ static void GrpcLogEntry(gpr_log_func_args* args)
 		UE_LOG(LogTurboLink, Error, TEXT("%s"), *logMessage);
 		break;
 	}
+#endif
 }
 
 static gpr_log_severity GetConfiguredGrpcLogSeverity(const UTurboLinkGrpcConfig* Config)
