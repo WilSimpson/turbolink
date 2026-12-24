@@ -26,7 +26,9 @@ What it does (Docs/api/ADR-001-grpc-threading.md, ADR-002-generated-code-layout.
      a TSharedPtr: it is sent only when it is set, and stays null when it was not received. A
      conversion left without that guard is a problem, and the run fails. Every other `optional` field
      gets a flag beside it, bHas<Field> (*Message.h): it says whether the field was received, and
-     without it the field is not sent.
+     without it the field is not sent. A message field without `optional` is a plain struct and the
+     generator sends it always; here an empty one is not sent (but money is: no coins are an amount). Where empty means something else than
+     unset, in the *Request messages, the flag bHas<Field> sends it anyway.
   5. Emits Private/SMmoApiManifest/TurboLinkMethodTable.cpp (every method with its kind and
      audience; drives retry service configs and the audience policy) and
      Private/SMmoApiManifest/api_manifest.json (per-file audience, for the per-audience module
@@ -362,6 +364,9 @@ RECEIVE = re.compile(r"^void GRPC_TO_TURBOLINK\(const ::([\w:]+)\* in, (\w+)\* o
 SEND = re.compile(r"^void TURBOLINK_TO_GRPC\(const \w+\* in, ::([\w:]+)\* out\)\r?\n\{.*?^\}", re.S | re.M)
 
 
+PB_MONEY = re.compile(r"^  // \.mmo\.type\.v1\.Money (\w+) = \d+", re.M)
+
+
 def message_key(name):
     """One name for a message, however it is written: mmo.x.v1.Outer.Inner or mmo::x::v1::Outer_Inner."""
     return re.sub(r"\W+", "_", name)
@@ -414,9 +419,50 @@ def flag_optional_fields(text, optional):
     return SEND.sub(send, text), flags, left
 
 
+PLAIN_IN = re.compile(r"^    GRPC_TO_TURBOLINK\(&\(in->(\w+)\(\)\), &\(out->(\w+)\)\);(\r?)$", re.M)
+PLAIN_OUT = re.compile(
+    r"^(    TURBOLINK_TO_GRPC\(&\(in->(\w+)\), out->mutable_(\w+)\(\)\);)(\r?)$(?!\n    if \(.*ByteSizeLong)", re.M)
+
+
+def money_fields(text):
+    """The plain fields of an amount of money in a .pb.h, by message."""
+    return {message_key(m[1]): PB_MONEY.findall(m[2]) for m in PB_CLASS.finditer(text)}
+
+
+def drop_empty_messages(text, money):
+    """An empty message of a plain message field is not sent, unless it is money or the flag of a *Request
+    message says so. Returns the text and {(struct, field)} of the flags."""
+    flags = set()
+
+    def is_request(match):
+        return match[1].endswith("Request")
+
+    def receive(match):
+        def field(line):
+            if line[1] in money.get(message_key(match[1]), ()):
+                return line[0]
+            flags.add((match[2], line[2]))
+            flag = f"    out->bHas{line[2]}=in->has_{line[1]}();{line[3]}"
+            return line[0] if flag in match[0] else line[0] + "\n" + flag
+        return PLAIN_IN.sub(field, match[0]) if is_request(match) else match[0]
+
+    def send(match):
+        def field(line):
+            if line[3] in money.get(message_key(match[1]), ()):
+                return line[0]
+            keep = f"!in->bHas{line[2]} && " if is_request(match) else ""
+            return f"{line[1]}{line[4]}\n    if ({keep}out->{line[3]}().ByteSizeLong() == 0) {{ out->clear_{line[3]}(); }}{line[4]}"
+        return PLAIN_OUT.sub(field, match[0])
+
+    return SEND.sub(send, RECEIVE.sub(receive, text)), flags
+
+
 def transform_message_h(text, flags):
     """Adds the flags to the structs. Returns the text and the flags it found a struct for."""
     done = set()
+
+    def is_plain(line):
+        return line.startswith("    FGrpc")
 
     def struct(match):
         body = match[0]
@@ -430,7 +476,7 @@ def transform_message_h(text, flags):
             if f"bool bHas{name} = false;" not in body:
                 end = line[1] + "\n"
                 body = (body[:line.end()] + "\n" + end
-                        + f"    // Whether {name} was received; without it {name} is not sent." + end
+                        + f"    // Whether {name} was received; without it {'an empty ' if is_plain(line[0]) else ''}{name} is not sent." + end
                         + "    UPROPERTY(BlueprintReadWrite, Category = TurboLink)" + end
                         + f"    bool bHas{name} = false;{line[1]}" + body[line.end():])
         return body
@@ -610,11 +656,13 @@ def main():
     private = os.path.join(root, "Private")
     public = os.path.join(root, "Public")
 
-    optional = {}
+    optional, money = {}, {}
     for folder, _, files in os.walk(os.path.join(private, "pb", "mmo")):
         for f in sorted(files):
             if f.endswith(".pb.h") and not f.endswith(".grpc.pb.h"):
-                optional.update(optional_fields(read(os.path.join(folder, f))))
+                header = read(os.path.join(folder, f))
+                optional.update(optional_fields(header))
+                money.update(money_fields(header))
     flags = set()
 
     lambdas_by_service = {}
@@ -655,7 +703,8 @@ def main():
             elif ext in (".cpp", ".inl") and stem.endswith("Marshaling"):
                 new, left = transform_marshaling_cpp(text)
                 new, found, unflagged = flag_optional_fields(new, optional)
-                flags |= found
+                new, plain = drop_empty_messages(new, money)
+                flags |= found | plain
                 problems += [f"{path}: {p}" for p in left + unflagged]
             writer.write(path, new)
 

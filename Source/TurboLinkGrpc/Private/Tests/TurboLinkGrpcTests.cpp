@@ -5,6 +5,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Misc/AutomationTest.h"
+#include "SMmoCharacterV1/CharacterGameServerServiceMarshaling.h"
 #include "SMmoIdentityV1/AccountServiceMarshaling.h"
 #include "SMmoInventoryV1/InventoryGameServerServiceMarshaling.h"
 #include "TurboLinkGrpcConfig.h"
@@ -129,6 +130,30 @@ bool FMMOApiTurboLinkOptionalFieldTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("%s: received"), Case.Name), Received.bHasClientDiagnostics, Case.bHas);
 		TestEqual(FString::Printf(TEXT("%s: value received"), Case.Name), Received.ClientDiagnostics, Case.bValue);
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMOApiTurboLinkEmptyMessageTest, "MMO.Api.TurboLink.EmptyMessage",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::ServerContext | EAutomationTestFlags::EngineFilter)
+/** Nobody asked for what an empty message can mean, such as "no buffs any more". */
+bool FMMOApiTurboLinkEmptyMessageTest::RunTest(const FString& Parameters)
+{
+	FGrpcMmoCharacterV1RecordProgressRequest Request;
+	::mmo::character::v1::RecordProgressRequest Sent;
+	TURBOLINK_TO_GRPC(&Request, &Sent);
+	TestTrue(TEXT("nothing set, nothing sent"), !Sent.has_vitals() && !Sent.has_buffs() && !Sent.has_public_look());
+
+	Request.bHasBuffs = true;
+	Request.Vitals.Health = 5;
+	Sent.Clear();
+	TURBOLINK_TO_GRPC(&Request, &Sent);
+	TestTrue(TEXT("empty on purpose, or with something in it"), Sent.has_buffs() && Sent.vitals().health() == 5 && !Sent.has_public_look());
+
+	Request.Buffs.Buffs.AddDefaulted_GetRef().RemainingMs = 1000;
+	Request.Buffs.Buffs.AddDefaulted_GetRef().ExpireTime.Seconds = 1000;
+	Sent.Clear();
+	TURBOLINK_TO_GRPC(&Request, &Sent);
+	TestTrue(TEXT("a time that was not set does not become 1970"), Sent.buffs().buffs_size() == 2 && !Sent.buffs().buffs(0).has_expire_time() && Sent.buffs().buffs(1).has_expire_time());
 	return true;
 }
 
