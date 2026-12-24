@@ -13,7 +13,9 @@ namespace TurboLinkInterceptorDetail
 {
 	FString ToFString(const std::string& In)
 	{
-		return FString(StringCast<TCHAR>((const UTF8CHAR*)In.c_str(), (int32)In.size()).Get());
+		// The converted text has no terminating zero, because its length is given.
+		const FUTF8ToTCHAR Converted((const ANSICHAR*)In.data(), (int32)In.size());
+		return FString::ConstructFromPtrSize(Converted.Get(), Converted.Length());
 	}
 
 	class FTurboLinkCorrelationInterceptor final : public grpc::experimental::Interceptor
