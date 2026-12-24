@@ -1,10 +1,11 @@
 // Automation tests of the TurboLink runtime pieces that need no server: enum mapping, tracing headers,
-// service-config generation and service audiences. Run with "Automation RunTests MMO.Api.TurboLink".
+// service-config generation, service audiences and optional message fields. Run with "Automation RunTests MMO.Api.TurboLink".
 #include "CoreMinimal.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Misc/AutomationTest.h"
+#include "SMmoInventoryV1/InventoryGameServerServiceMarshaling.h"
 #include "TurboLinkGrpcConfig.h"
 #include "TurboLinkGrpcEnumCast.h"
 #include "TurboLinkGrpcManager_Private.h"
@@ -54,6 +55,45 @@ bool FMMOApiTurboLinkEnumCastTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("unknown value maps to 0"), TurboLinkEnumCast<EGrpcServiceState>(42) == EGrpcServiceState::NotCreate);
 	TestTrue(TEXT("out of uint8 range maps to 0"), TurboLinkEnumCast<EGrpcServiceState>(256 + 3) == EGrpcServiceState::NotCreate);
 	TestTrue(TEXT("negative maps to 0"), TurboLinkEnumCast<EGrpcServiceState>(-1) == EGrpcServiceState::NotCreate);
+	return true;
+}
+
+// The game server applies a batch without a check of the wearer whenever nothing is equipped.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMOApiTurboLinkOptionalMessageTest, "MMO.Api.TurboLink.OptionalMessage",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::ServerContext | EAutomationTestFlags::EngineFilter)
+bool FMMOApiTurboLinkOptionalMessageTest::RunTest(const FString& Parameters)
+{
+	FGrpcMmoInventoryV1ApplyOps Batch;
+	Batch.Seq = 7;
+
+	::mmo::inventory::v1::ApplyOps Sent;
+	TURBOLINK_TO_GRPC(&Batch, &Sent);
+	TestFalse(TEXT("an absent message is not sent"), Sent.has_equip_check());
+	TestEqual(TEXT("the other fields are sent"), static_cast<int64>(Sent.seq()), static_cast<int64>(7));
+
+	FGrpcMmoInventoryV1ApplyOps Received;
+	Received.EquipCheck = MakeShared<FGrpcMmoInventoryV1EquipCheck>();
+	GRPC_TO_TURBOLINK(&Sent, &Received);
+	TestFalse(TEXT("an absent message is received as null"), Received.EquipCheck.IsValid());
+
+	Batch.EquipCheck = MakeShared<FGrpcMmoInventoryV1EquipCheck>();
+	Batch.EquipCheck->RulesVersion = 3;
+	Sent.Clear();
+	TURBOLINK_TO_GRPC(&Batch, &Sent);
+	TestTrue(TEXT("a set message is sent"), Sent.has_equip_check());
+	TestEqual(TEXT("with its fields"), static_cast<int32>(Sent.equip_check().rules_version()), 3);
+	GRPC_TO_TURBOLINK(&Sent, &Received);
+	if (TestTrue(TEXT("a set message is received"), Received.EquipCheck.IsValid()))
+	{
+		TestEqual(TEXT("with its fields"), static_cast<int32>(Received.EquipCheck->RulesVersion), 3);
+	}
+
+	// The case of a oneof is sent even when its message was never made.
+	FGrpcMmoInventoryV1OpenInventorySessionRequest Frame;
+	Frame.Message.MessageCase = EGrpcMmoInventoryV1OpenInventorySessionRequestMessage::ApplyOps;
+	::mmo::inventory::v1::OpenInventorySessionRequest Request;
+	TURBOLINK_TO_GRPC(&Frame, &Request);
+	TestTrue(TEXT("a oneof case without a message is sent empty"), Request.has_apply_ops());
 	return true;
 }
 
